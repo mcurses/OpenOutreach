@@ -1,6 +1,11 @@
 import pytest
 
-from linkedin.post_csv_launcher import load_posts_df
+from linkedin.db.posts import set_post_state
+from linkedin.navigation.enums import PostState
+from linkedin.post_csv_launcher import (
+    archive_completed_posts_from_input_csv,
+    load_posts_df,
+)
 
 
 class TestLoadPostsDf:
@@ -70,3 +75,47 @@ class TestLoadPostsDf:
         csv.write_text("name\nalice\n")
         with pytest.raises(ValueError, match="No URL column found"):
             load_posts_df(csv)
+
+
+def test_archives_completed_posts_and_rewrites_queue(fake_session, tmp_path):
+    csv = tmp_path / "posts.csv"
+    csv.write_text(
+        "url,source\n"
+        "https://www.linkedin.com/posts/a-activity-1,signal\n"
+        "https://www.linkedin.com/posts/b-activity-2,signal\n"
+    )
+
+    set_post_state(fake_session, "https://www.linkedin.com/posts/a-activity-1", PostState.COMPLETED.value)
+    set_post_state(fake_session, "https://www.linkedin.com/posts/b-activity-2", PostState.LIKED.value)
+
+    archive_path = archive_completed_posts_from_input_csv(
+        session=fake_session,
+        csv_path=csv,
+        run_id="testrun",
+    )
+
+    assert archive_path is not None
+    assert archive_path.name == "completed-posts-testrun.csv"
+    assert archive_path.parent.name == "processed_runs"
+
+    archived = archive_path.read_text()
+    assert "a-activity-1" in archived
+    assert "completed" in archived
+    assert "testrun" in archived
+    assert "b-activity-2" not in archived
+
+    queue_after = csv.read_text()
+    assert "b-activity-2" in queue_after
+    assert "a-activity-1" not in queue_after
+
+
+def test_archive_no_completed_posts_keeps_queue(fake_session, tmp_path):
+    csv = tmp_path / "posts.csv"
+    csv.write_text("url\nhttps://www.linkedin.com/posts/a-activity-1\n")
+    set_post_state(fake_session, "https://www.linkedin.com/posts/a-activity-1", PostState.LIKED.value)
+
+    archive_path = archive_completed_posts_from_input_csv(session=fake_session, csv_path=csv, run_id="testrun")
+
+    assert archive_path is None
+    assert csv.exists()
+    assert "a-activity-1" in csv.read_text()
