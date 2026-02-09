@@ -25,11 +25,23 @@ class Database:
         logger.info("Initializing local DB → %s", Path(db_path).name)
         self.engine = create_engine(db_url, connect_args={"check_same_thread": False})
         Base.metadata.create_all(bind=self.engine)
+        self._ensure_posts_schema()
         logger.debug("DB schema ready (tables ensured)")
 
         session_factory = sessionmaker(bind=self.engine)
         self.Session = scoped_session(session_factory)
         self.db_path = Path(db_path)
+
+    def _ensure_posts_schema(self):
+        with self.engine.connect() as conn:
+            rows = conn.exec_driver_sql("PRAGMA table_info(posts)").fetchall()
+            if not rows:
+                return
+            existing_columns = {row[1] for row in rows}
+            if "failure_reason" not in existing_columns:
+                conn.exec_driver_sql("ALTER TABLE posts ADD COLUMN failure_reason TEXT")
+                conn.commit()
+                logger.info("DB migration: added posts.failure_reason column")
 
     def get_session(self):
         return self.Session()

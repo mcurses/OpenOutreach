@@ -26,3 +26,15 @@ class Profile(Base):
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now(), nullable=False)
 
     state = Column(String, nullable=False, default="discovered")
+
+
+class Post(Base):
+    __tablename__ = "posts"
+
+    share_url = Column(String, primary_key=True)
+    activity_urn = Column(String, nullable=True)
+    state = Column(String, nullable=False, default="discovered")
+    failure_reason = Column(String, nullable=True)
+
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now(), nullable=False)
