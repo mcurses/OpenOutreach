@@ -1,5 +1,6 @@
 # linkedin/post_csv_launcher.py
 import logging
+import csv
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -14,16 +15,42 @@ from linkedin.sessions.registry import get_session
 
 logger = logging.getLogger(__name__)
 
+def _extract_raw_urls_loose(csv_path: Path) -> list[str]:
+    rows: list[list[str]] = []
+    with csv_path.open("r", newline="", encoding="utf-8") as handle:
+        reader = csv.reader(handle)
+        for row in reader:
+            if not row:
+                continue
+            if not any(str(cell).strip() for cell in row):
+                continue
+            rows.append([str(cell).strip() for cell in row])
 
-def _find_post_url_column(df: pd.DataFrame) -> str:
-    possible_cols = ["url", "share_url", "post_url"]
-    url_column = next(
-        (col for col in df.columns if col.lower() in [c.lower() for c in possible_cols]),
-        None,
-    )
-    if url_column is None:
-        raise ValueError(f"No URL column found. Available: {list(df.columns)}")
-    return url_column
+    if not rows:
+        return []
+
+    possible_cols = {"url", "share_url", "post_url"}
+    header = rows[0]
+    is_header = any(cell.lower() in possible_cols for cell in header)
+
+    if is_header:
+        url_idx = next((idx for idx, col in enumerate(header) if col.lower() in possible_cols), 0)
+        data_rows = rows[1:]
+    else:
+        first_value = str(header[0]).strip().lower() if header else ""
+        if first_value and "http" not in first_value and "linkedin.com" not in first_value:
+            raise ValueError(f"No URL column found. Available: {header}")
+        url_idx = 0
+        data_rows = rows
+
+    urls = []
+    for row in data_rows:
+        if url_idx >= len(row):
+            continue
+        value = str(row[url_idx]).strip()
+        if value:
+            urls.append(value)
+    return urls
 
 
 def load_posts_df(csv_path: Path | str):
@@ -31,21 +58,11 @@ def load_posts_df(csv_path: Path | str):
     if not csv_path.is_file():
         raise FileNotFoundError(f"CSV file not found: {csv_path}")
 
-    df = pd.read_csv(csv_path)
-    url_column = _find_post_url_column(df)
-
-    urls_df = (
-        df[[url_column]]
-        .astype(str)
-        .apply(lambda col: col.str.strip())
-        .replace({"nan": None, "<NA>": None})
-        .dropna()
-        .drop_duplicates()
-    )
+    urls_df = pd.DataFrame({"raw_url": _extract_raw_urls_loose(csv_path)}).drop_duplicates()
 
     normalized_urls = []
     invalid_count = 0
-    for raw_url in urls_df[url_column].tolist():
+    for raw_url in urls_df["raw_url"].tolist():
         try:
             normalized_urls.append(normalize_share_url(raw_url))
         except ValueError:
@@ -74,40 +91,38 @@ def archive_completed_posts_from_input_csv(
     if not csv_path.is_file():
         raise FileNotFoundError(f"CSV file not found: {csv_path}")
 
-    source_df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
-    if source_df.empty:
+    raw_urls = _extract_raw_urls_loose(csv_path)
+    if not raw_urls:
         logger.info("Input CSV is empty, nothing to archive")
         return None
 
-    url_column = _find_post_url_column(source_df)
     now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     current_run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
     completed_rows: list[dict] = []
-    remaining_rows: list[dict] = []
+    remaining_urls: list[str] = []
 
-    for row in source_df.to_dict(orient="records"):
-        raw_url = str(row.get(url_column, "")).strip()
+    for raw_url in raw_urls:
         if not raw_url:
-            remaining_rows.append(row)
             continue
 
         try:
             share_url = normalize_share_url(raw_url)
         except ValueError:
-            remaining_rows.append(row)
+            remaining_urls.append(raw_url)
             continue
 
         post = get_post(session, share_url)
         if post and post.state == PostState.COMPLETED.value:
-            archived_row = dict(row)
-            archived_row["share_url"] = share_url
-            archived_row["final_state"] = post.state
-            archived_row["processed_at"] = now_iso
-            archived_row["run_id"] = current_run_id
-            completed_rows.append(archived_row)
+            completed_rows.append({
+                "url": raw_url,
+                "share_url": share_url,
+                "final_state": post.state,
+                "processed_at": now_iso,
+                "run_id": current_run_id,
+            })
         else:
-            remaining_rows.append(row)
+            remaining_urls.append(raw_url)
 
     if not completed_rows:
         logger.info("No completed posts found for archival")
@@ -118,17 +133,16 @@ def archive_completed_posts_from_input_csv(
     archive_path = archive_dir / f"completed-posts-{current_run_id}.csv"
 
     pd.DataFrame(completed_rows).to_csv(archive_path, index=False)
-    pd.DataFrame(remaining_rows, columns=source_df.columns).to_csv(csv_path, index=False)
+    pd.DataFrame({"url": remaining_urls}).to_csv(csv_path, index=False)
 
     logger.info(
         "Archived %d completed post(s) to %s and kept %d queued post(s) in %s",
         len(completed_rows),
         archive_path,
-        len(remaining_rows),
+        len(remaining_urls),
         csv_path,
     )
     return archive_path
-
 
 def launch_like_reshare_campaign(handle: Optional[str] = None):
     if handle is None:

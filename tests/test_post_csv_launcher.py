@@ -70,6 +70,18 @@ class TestLoadPostsDf:
         assert len(df) == 1
         assert df.iloc[0]["share_url"] == "https://www.linkedin.com/posts/a-activity-1"
 
+    def test_handles_mixed_row_width_csv(self, tmp_path):
+        csv = tmp_path / "posts.csv"
+        csv.write_text(
+            "share_url\n"
+            "https://www.linkedin.com/posts/a-activity-1\n"
+            "https://www.linkedin.com/posts/b-activity-2,signal,2026-02-08T10:01:00Z,msg-1,group-1\n"
+        )
+        df = load_posts_df(csv)
+        assert len(df) == 2
+        assert "https://www.linkedin.com/posts/a-activity-1" in set(df["share_url"].tolist())
+        assert "https://www.linkedin.com/posts/b-activity-2" in set(df["share_url"].tolist())
+
     def test_no_url_column_raises(self, tmp_path):
         csv = tmp_path / "bad.csv"
         csv.write_text("name\nalice\n")
