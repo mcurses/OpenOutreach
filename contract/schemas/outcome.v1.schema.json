@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "bridge.outcome.v1.schema.json",
+  "title": "Bridge Outcome v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "contract_version",
+    "type",
+    "event_id",
+    "url_normalized",
+    "state",
+    "processed_at",
+    "run_id",
+    "worker"
+  ],
+  "properties": {
+    "contract_version": { "const": 1 },
+    "type": { "const": "bridge.outcome.v1" },
+    "event_id": { "type": "string", "minLength": 8 },
+    "url_normalized": { "type": "string", "minLength": 1 },
+    "state": {
+      "type": "string",
+      "enum": ["completed", "failed", "skipped"]
+    },
+    "processed_at": { "type": "string", "format": "date-time" },
+    "run_id": { "type": "string", "minLength": 8 },
+    "requested_action": {
+      "type": "string",
+      "enum": ["like_only", "like_and_reshare"]
+    },
+    "applied_action": {
+      "type": "string",
+      "enum": ["like_only", "like_and_reshare"]
+    },
+    "source": { "type": "string" },
+    "group_id": { "type": "string" },
+    "signal_message_id": { "type": "string" },
+    "failure_reason": { "type": "string" },
+    "evidence_type": { "type": "string" },
+    "worker": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["repo", "campaign", "handle"],
+      "properties": {
+        "repo": { "const": "OpenOutreach" },
+        "campaign": { "const": "like_reshare" },
+        "handle": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "bridge.event.v1.schema.json",
+  "title": "Bridge Event v1",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "contract_version",
+    "type",
+    "event_id",
+    "url",
+    "url_normalized",
+    "requested_action",
+    "source",
+    "created_at"
+  ],
+  "properties": {
+    "contract_version": { "const": 1 },
+    "type": { "const": "bridge.event.v1" },
+    "event_id": { "type": "string", "minLength": 8 },
+    "url": { "type": "string", "minLength": 1 },
+    "url_normalized": { "type": "string", "minLength": 1 },
+    "requested_action": {
+      "type": "string",
+      "enum": ["like_only", "like_and_reshare"]
+    },
+    "source": { "type": "string", "minLength": 1 },
+    "created_at": { "type": "string", "format": "date-time" },
+    "group_id": { "type": "string" },
+    "signal_message_id": { "type": "string" },
+    "metadata": { "type": "object" }
+  }
+}
