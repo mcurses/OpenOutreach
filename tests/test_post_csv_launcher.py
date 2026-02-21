@@ -5,6 +5,7 @@ from linkedin.navigation.enums import PostState
 from linkedin.post_csv_launcher import (
     archive_completed_posts_from_input_csv,
     load_posts_df,
+    process_bridge_events,
 )
 
 
@@ -224,3 +225,53 @@ def test_archive_no_completed_posts_keeps_queue(fake_session, tmp_path):
     assert archive_path is None
     assert csv.exists()
     assert "a-activity-1" in csv.read_text()
+
+
+def test_process_bridge_events_emits_completed_outcome(fake_session, tmp_path, monkeypatch):
+    ingress = tmp_path / "events.jsonl"
+    egress = tmp_path / "outcomes.jsonl"
+    ingress.write_text(
+        '{"contract_version":1,"type":"bridge.event.v1","event_id":"evt1","url":"https://www.linkedin.com/posts/a-activity-1","url_normalized":"https://www.linkedin.com/posts/a-activity-1","requested_action":"like_and_reshare","source":"signal","created_at":"2026-02-21T12:00:00Z","group_id":"g","signal_message_id":"m1"}\n'
+    )
+
+    def _fake_process_posts(session, posts):
+        for post in posts:
+            set_post_state(session, post["share_url"], PostState.COMPLETED.value)
+
+    monkeypatch.setattr("linkedin.post_csv_launcher.process_posts", _fake_process_posts)
+    process_bridge_events(
+        session=fake_session,
+        input_path=ingress,
+        output_path=egress,
+        handle="jane_doe_main",
+    )
+
+    lines = [line for line in egress.read_text().splitlines() if line.strip()]
+    assert len(lines) == 1
+    assert '"event_id": "evt1"' in lines[0]
+    assert '"state": "completed"' in lines[0]
+
+
+def test_process_bridge_events_skips_events_with_existing_outcome(fake_session, tmp_path, monkeypatch):
+    ingress = tmp_path / "events.jsonl"
+    egress = tmp_path / "outcomes.jsonl"
+    ingress.write_text(
+        '{"contract_version":1,"type":"bridge.event.v1","event_id":"evt1","url":"https://www.linkedin.com/posts/a-activity-1","url_normalized":"https://www.linkedin.com/posts/a-activity-1","requested_action":"like_and_reshare","source":"signal","created_at":"2026-02-21T12:00:00Z"}\n'
+    )
+    egress.write_text(
+        '{"contract_version":1,"type":"bridge.outcome.v1","event_id":"evt1","url_normalized":"https://www.linkedin.com/posts/a-activity-1","state":"completed","processed_at":"2026-02-21T12:01:00Z","run_id":"x","worker":{"repo":"OpenOutreach","campaign":"like_reshare","handle":"jane"}}\n'
+    )
+
+    def _unexpected_call(_session, _posts):
+        raise AssertionError("process_posts should not run for already completed event")
+
+    monkeypatch.setattr("linkedin.post_csv_launcher.process_posts", _unexpected_call)
+    process_bridge_events(
+        session=fake_session,
+        input_path=ingress,
+        output_path=egress,
+        handle="jane_doe_main",
+    )
+
+    lines = [line for line in egress.read_text().splitlines() if line.strip()]
+    assert len(lines) == 1

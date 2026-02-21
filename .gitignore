@@ -12,4 +12,5 @@ assets/cookies/
 assets/data/
 assets/inputs/post_share_urls.csv
 assets/inputs/processed_runs/
+assets/bridge/
 /*.db

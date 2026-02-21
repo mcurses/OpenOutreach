@@ -2,6 +2,8 @@
 import logging
 import csv
 import re
+import json
+import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -19,6 +21,9 @@ logger = logging.getLogger(__name__)
 URL_COLUMN_NAMES = {"url", "share_url", "post_url"}
 SIGNAL_GROUP_COLUMN_NAMES = {"signal_group", "group", "source_group", "group_id", "groupid"}
 GROUP_ID_VALUE_RE = re.compile(r"^[A-Za-z0-9+/=]{16,}$")
+BRIDGE_EVENT_TYPE = "bridge.event.v1"
+BRIDGE_OUTCOME_TYPE = "bridge.outcome.v1"
+BRIDGE_CONTRACT_VERSION = 1
 
 
 def _looks_like_group_id(value: str | None) -> bool:
@@ -88,6 +93,203 @@ def _extract_rows_loose(csv_path: Path) -> list[dict]:
             parsed_rows.append({"raw_url": value, "signal_group": signal_group})
     return parsed_rows
 
+
+def _read_jsonl_rows(file_path: Path) -> list[dict]:
+    if not file_path.exists():
+        return []
+    rows: list[dict] = []
+    with file_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                row = json.loads(raw)
+            except json.JSONDecodeError:
+                logger.warning("Skipping malformed JSONL line in %s", file_path)
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+    return rows
+
+
+def _append_jsonl_row(file_path: Path, row: dict):
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    with file_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row, ensure_ascii=True) + "\n")
+
+
+def _default_event_id(row: dict) -> str:
+    digest = hashlib.sha256(
+        "|".join(
+            [
+                str(row.get("url_normalized") or row.get("url") or ""),
+                str(row.get("group_id") or ""),
+                str(row.get("signal_message_id") or ""),
+                str(row.get("created_at") or ""),
+                str(row.get("source") or ""),
+            ]
+        ).encode("utf-8")
+    ).hexdigest()
+    return digest[:20]
+
+
+def _load_bridge_events(input_path: Path, session: "AccountSession") -> list[dict]:
+    rows = _read_jsonl_rows(input_path)
+    if not rows:
+        return []
+
+    events: list[dict] = []
+    seen_event_ids: set[str] = set()
+    for row in rows:
+        if row.get("type") != BRIDGE_EVENT_TYPE:
+            continue
+        event_id = str(row.get("event_id") or _default_event_id(row)).strip()
+        if not event_id or event_id in seen_event_ids:
+            continue
+        seen_event_ids.add(event_id)
+
+        raw_url = str(row.get("url_normalized") or row.get("url") or "").strip()
+        try:
+            share_url = normalize_share_url(raw_url)
+            invalid_reason = None
+        except ValueError:
+            share_url = ""
+            invalid_reason = f"Invalid LinkedIn URL: {raw_url}"
+
+        signal_group = normalize_signal_group(row.get("group_id"))
+        requested_action = str(row.get("requested_action") or "").strip().lower()
+        if requested_action not in {PostAction.LIKE_ONLY.value, PostAction.LIKE_AND_RESHARE.value}:
+            requested_action = resolve_post_action(session, signal_group)
+
+        events.append(
+            {
+                "event_id": event_id,
+                "raw_url": raw_url,
+                "share_url": share_url,
+                "signal_group": signal_group,
+                "post_action": requested_action,
+                "source": str(row.get("source") or "").strip(),
+                "signal_message_id": str(row.get("signal_message_id") or "").strip(),
+                "created_at": str(row.get("created_at") or "").strip(),
+                "invalid_reason": invalid_reason,
+            }
+        )
+    return events
+
+
+def _load_existing_outcome_event_ids(output_path: Path) -> set[str]:
+    rows = _read_jsonl_rows(output_path)
+    terminal_states = {PostState.COMPLETED.value, PostState.FAILED.value, "completed", "failed", "skipped"}
+    event_ids = set()
+    for row in rows:
+        if row.get("type") != BRIDGE_OUTCOME_TYPE:
+            continue
+        event_id = str(row.get("event_id") or "").strip()
+        if not event_id:
+            continue
+        state = str(row.get("state") or "").strip().lower()
+        if state in terminal_states:
+            event_ids.add(event_id)
+    return event_ids
+
+
+def _emit_bridge_outcome(
+    output_path: Path,
+    *,
+    event: dict,
+    state: str,
+    run_id: str,
+    handle: str,
+    failure_reason: str | None = None,
+):
+    row = {
+        "contract_version": BRIDGE_CONTRACT_VERSION,
+        "type": BRIDGE_OUTCOME_TYPE,
+        "event_id": event["event_id"],
+        "url_normalized": event.get("share_url") or event.get("raw_url") or "",
+        "state": state,
+        "processed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "run_id": run_id,
+        "requested_action": event.get("post_action") or PostAction.LIKE_AND_RESHARE.value,
+        "applied_action": event.get("post_action") or PostAction.LIKE_AND_RESHARE.value,
+        "source": event.get("source") or "",
+        "group_id": event.get("signal_group") or "",
+        "signal_message_id": event.get("signal_message_id") or "",
+        "failure_reason": failure_reason or "",
+        "evidence_type": "post_state",
+        "worker": {
+            "repo": "OpenOutreach",
+            "campaign": "like_reshare",
+            "handle": handle,
+        },
+    }
+    _append_jsonl_row(output_path, row)
+
+
+def process_bridge_events(
+    session: "AccountSession",
+    input_path: Path | str,
+    output_path: Path | str,
+    *,
+    handle: str,
+):
+    ingress_path = Path(input_path)
+    egress_path = Path(output_path)
+    if not ingress_path.exists():
+        logger.info("Bridge ingress file not found, nothing to process: %s", ingress_path)
+        return
+
+    events = _load_bridge_events(ingress_path, session=session)
+    if not events:
+        logger.info("No bridge events found in %s", ingress_path)
+        return
+
+    processed_event_ids = _load_existing_outcome_event_ids(egress_path)
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    logger.info("Loaded %d bridge events (%d already completed)", len(events), len(processed_event_ids))
+
+    for event in events:
+        if event["event_id"] in processed_event_ids:
+            continue
+
+        if event["invalid_reason"]:
+            _emit_bridge_outcome(
+                egress_path,
+                event=event,
+                state=PostState.FAILED.value,
+                run_id=run_id,
+                handle=handle,
+                failure_reason=event["invalid_reason"],
+            )
+            continue
+
+        post_payload = {
+            "share_url": event["share_url"],
+            "signal_group": event["signal_group"],
+            "post_action": event["post_action"],
+        }
+        add_posts(session, [post_payload])
+        process_posts(session, [post_payload])
+        post_db = get_post(session, event["share_url"])
+        if post_db is None:
+            final_state = PostState.FAILED.value
+            failure_reason = "Post row missing after processing"
+        else:
+            final_state = str(post_db.state)
+            failure_reason = post_db.failure_reason
+
+        if final_state not in {PostState.COMPLETED.value, PostState.FAILED.value}:
+            final_state = "skipped"
+
+        _emit_bridge_outcome(
+            egress_path,
+            event=event,
+            state=final_state,
+            run_id=run_id,
+            handle=handle,
+            failure_reason=failure_reason,
+        )
 
 def resolve_post_action(session: "AccountSession", signal_group: str | None) -> str:
     cfg = session.account_cfg
@@ -245,6 +447,21 @@ def launch_like_reshare_campaign(handle: Optional[str] = None):
         )
 
     logger.info("Launching post campaign -> running as @%s | CSV: %s", handle, input_csv)
+    session.ensure_browser()
+    input_path = Path(input_csv)
+    if input_path.suffix.lower() == ".jsonl":
+        output_jsonl = session.account_cfg.get("post_output_jsonl")
+        if not output_jsonl:
+            output_jsonl = Path("assets/bridge/egress/outcomes.jsonl")
+        logger.info("Bridge mode enabled -> ingress: %s | egress: %s", input_path, output_jsonl)
+        process_bridge_events(
+            session=session,
+            input_path=input_path,
+            output_path=output_jsonl,
+            handle=handle,
+        )
+        return
+
     posts_df = load_posts_df(input_csv, session=session)
     add_posts(session, posts_df.to_dict(orient="records"))
     posts = posts_df.to_dict(orient="records")
@@ -254,7 +471,5 @@ def launch_like_reshare_campaign(handle: Optional[str] = None):
         len(posts),
         action_counts or {PostAction.LIKE_AND_RESHARE.value: 0, PostAction.LIKE_ONLY.value: 0},
     )
-
-    session.ensure_browser()
     process_posts(session, posts)
     archive_completed_posts_from_input_csv(session=session, csv_path=input_csv)
