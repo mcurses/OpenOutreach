@@ -42,6 +42,16 @@ class Database:
                 conn.exec_driver_sql("ALTER TABLE posts ADD COLUMN failure_reason TEXT")
                 conn.commit()
                 logger.info("DB migration: added posts.failure_reason column")
+            if "signal_group" not in existing_columns:
+                conn.exec_driver_sql("ALTER TABLE posts ADD COLUMN signal_group TEXT")
+                conn.commit()
+                logger.info("DB migration: added posts.signal_group column")
+            if "post_action" not in existing_columns:
+                conn.exec_driver_sql(
+                    "ALTER TABLE posts ADD COLUMN post_action TEXT NOT NULL DEFAULT 'like_and_reshare'"
+                )
+                conn.commit()
+                logger.info("DB migration: added posts.post_action column")
 
     def get_session(self):
         return self.Session()

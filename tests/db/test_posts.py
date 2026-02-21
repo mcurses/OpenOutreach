@@ -2,6 +2,7 @@ import pytest
 
 from linkedin.db.models import Post
 from linkedin.db.posts import (
+    add_posts,
     add_post_urls,
     extract_activity_urn,
     get_post,
@@ -44,6 +45,45 @@ class TestAddPostUrls:
             ],
         )
         assert fake_session.db_session.query(Post).count() == 1
+
+
+class TestAddPosts:
+    def test_duplicate_url_prefers_like_and_reshare(self, fake_session):
+        add_posts(
+            fake_session,
+            [
+                {
+                    "share_url": "https://www.linkedin.com/posts/a-activity-1",
+                    "signal_group": "group_like_only",
+                    "post_action": "like_only",
+                },
+                {
+                    "share_url": "https://www.linkedin.com/posts/a-activity-1",
+                    "signal_group": "group_reshare",
+                    "post_action": "like_and_reshare",
+                },
+            ],
+        )
+        row = get_post(fake_session, "https://www.linkedin.com/posts/a-activity-1")
+        assert row is not None
+        assert row.post_action == "like_and_reshare"
+
+    def test_add_post_urls_defaults_to_like_and_reshare(self, fake_session):
+        add_post_urls(fake_session, ["https://www.linkedin.com/posts/a-activity-1"])
+        row = get_post(fake_session, "https://www.linkedin.com/posts/a-activity-1")
+        assert row is not None
+        assert row.post_action == "like_and_reshare"
+
+    def test_upgrade_action_reopens_completed_post_for_reshare(self, fake_session):
+        share_url = "https://www.linkedin.com/posts/a-activity-1"
+        add_posts(fake_session, [{"share_url": share_url, "post_action": "like_only"}])
+        set_post_state(fake_session, share_url, PostState.COMPLETED.value)
+
+        add_posts(fake_session, [{"share_url": share_url, "post_action": "like_and_reshare"}])
+        row = get_post(fake_session, share_url)
+        assert row is not None
+        assert row.post_action == "like_and_reshare"
+        assert row.state == PostState.LIKED.value
 
 
 class TestSetPostState:

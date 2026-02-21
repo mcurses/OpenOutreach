@@ -1,6 +1,7 @@
 # linkedin/post_csv_launcher.py
 import logging
 import csv
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -9,13 +10,39 @@ import pandas as pd
 
 from linkedin.campaigns.like_reshare import process_posts
 from linkedin.conf import get_first_active_account
-from linkedin.db.posts import add_post_urls, get_post, normalize_share_url
-from linkedin.navigation.enums import PostState
+from linkedin.db.posts import add_posts, get_post, normalize_share_url, normalize_signal_group
+from linkedin.navigation.enums import PostAction, PostState
 from linkedin.sessions.registry import get_session
 
 logger = logging.getLogger(__name__)
 
-def _extract_raw_urls_loose(csv_path: Path) -> list[str]:
+URL_COLUMN_NAMES = {"url", "share_url", "post_url"}
+SIGNAL_GROUP_COLUMN_NAMES = {"signal_group", "group", "source_group", "group_id", "groupid"}
+GROUP_ID_VALUE_RE = re.compile(r"^[A-Za-z0-9+/=]{16,}$")
+
+
+def _looks_like_group_id(value: str | None) -> bool:
+    if value is None:
+        return False
+    candidate = str(value).strip()
+    if not candidate:
+        return False
+    return bool(GROUP_ID_VALUE_RE.match(candidate))
+
+
+def _extract_fallback_group_id_from_row(row: list[str], url_idx: int) -> str | None:
+    # Listener rows may contain extra columns even if header only has "url".
+    # Prefer the right-most base64-ish token, excluding the URL column.
+    for idx in range(len(row) - 1, -1, -1):
+        if idx == url_idx:
+            continue
+        value = normalize_signal_group(row[idx])
+        if _looks_like_group_id(value):
+            return value
+    return None
+
+
+def _extract_rows_loose(csv_path: Path) -> list[dict]:
     rows: list[list[str]] = []
     with csv_path.open("r", newline="", encoding="utf-8") as handle:
         reader = csv.reader(handle)
@@ -29,49 +56,101 @@ def _extract_raw_urls_loose(csv_path: Path) -> list[str]:
     if not rows:
         return []
 
-    possible_cols = {"url", "share_url", "post_url"}
     header = rows[0]
-    is_header = any(cell.lower() in possible_cols for cell in header)
+    lower_header = [cell.lower() for cell in header]
+    is_header = any(cell in URL_COLUMN_NAMES for cell in lower_header)
 
     if is_header:
-        url_idx = next((idx for idx, col in enumerate(header) if col.lower() in possible_cols), 0)
+        url_idx = next((idx for idx, col in enumerate(lower_header) if col in URL_COLUMN_NAMES), 0)
+        signal_idx = next((idx for idx, col in enumerate(lower_header) if col in SIGNAL_GROUP_COLUMN_NAMES), None)
         data_rows = rows[1:]
     else:
         first_value = str(header[0]).strip().lower() if header else ""
         if first_value and "http" not in first_value and "linkedin.com" not in first_value:
             raise ValueError(f"No URL column found. Available: {header}")
         url_idx = 0
+        signal_idx = None
         data_rows = rows
 
-    urls = []
+    parsed_rows: list[dict] = []
     for row in data_rows:
         if url_idx >= len(row):
             continue
         value = str(row[url_idx]).strip()
         if value:
-            urls.append(value)
-    return urls
+            signal_group = None
+            if signal_idx is not None and signal_idx < len(row):
+                signal_group = normalize_signal_group(row[signal_idx])
+            if not _looks_like_group_id(signal_group):
+                fallback_group_id = _extract_fallback_group_id_from_row(row, url_idx=url_idx)
+                if fallback_group_id:
+                    signal_group = fallback_group_id
+            parsed_rows.append({"raw_url": value, "signal_group": signal_group})
+    return parsed_rows
 
 
-def load_posts_df(csv_path: Path | str):
+def resolve_post_action(session: "AccountSession", signal_group: str | None) -> str:
+    cfg = session.account_cfg
+    default_action = str(cfg.get("default_post_action", PostAction.LIKE_AND_RESHARE.value)).strip().lower()
+    if default_action not in {PostAction.LIKE_ONLY.value, PostAction.LIKE_AND_RESHARE.value}:
+        default_action = PostAction.LIKE_AND_RESHARE.value
+
+    allowed_groups = set(cfg.get("reshare_enabled_signal_groups", []) or [])
+    if not allowed_groups:
+        return default_action
+    if signal_group and signal_group in allowed_groups:
+        return PostAction.LIKE_AND_RESHARE.value
+    return PostAction.LIKE_ONLY.value
+
+
+def load_posts_df(csv_path: Path | str, session: "AccountSession"):
     csv_path = Path(csv_path)
     if not csv_path.is_file():
         raise FileNotFoundError(f"CSV file not found: {csv_path}")
 
-    urls_df = pd.DataFrame({"raw_url": _extract_raw_urls_loose(csv_path)}).drop_duplicates()
+    parsed_rows = _extract_rows_loose(csv_path)
+    rows_df = pd.DataFrame(parsed_rows)
+    if rows_df.empty:
+        rows_df = pd.DataFrame(columns=["raw_url", "signal_group"])
+    rows_df = rows_df.drop_duplicates()
 
-    normalized_urls = []
+    normalized_rows = []
     invalid_count = 0
-    for raw_url in urls_df["raw_url"].tolist():
+    for row in rows_df.to_dict(orient="records"):
+        raw_url = row["raw_url"]
         try:
-            normalized_urls.append(normalize_share_url(raw_url))
+            share_url = normalize_share_url(raw_url)
         except ValueError:
             invalid_count += 1
             logger.warning("Skipping invalid post URL: %s", raw_url)
+            continue
+        signal_group = normalize_signal_group(row.get("signal_group"))
+        normalized_rows.append(
+            {
+                "share_url": share_url,
+                "signal_group": signal_group,
+                "post_action": resolve_post_action(session, signal_group),
+            }
+        )
 
-    posts_df = pd.DataFrame({"share_url": normalized_urls}).drop_duplicates()
+    if not normalized_rows:
+        posts_df = pd.DataFrame(columns=["share_url", "signal_group", "post_action"])
+    else:
+        posts_df = pd.DataFrame(normalized_rows)
+        # Duplicate URL policy: keep strongest action (like_and_reshare beats like_only)
+        action_order = pd.Categorical(
+            posts_df["post_action"],
+            categories=[PostAction.LIKE_ONLY.value, PostAction.LIKE_AND_RESHARE.value],
+            ordered=True,
+        )
+        posts_df = (
+            posts_df.assign(_action_rank=action_order)
+            .sort_values("_action_rank", ascending=False)
+            .drop_duplicates(subset=["share_url"], keep="first")
+            .drop(columns=["_action_rank"])
+        )
 
-    dropped = len(urls_df) - len(posts_df) - invalid_count
+    dropped = len(rows_df) - len(posts_df) - invalid_count
     if dropped:
         logger.info("Dropped %d duplicate post URL(s) after normalization", dropped)
     if invalid_count:
@@ -91,8 +170,8 @@ def archive_completed_posts_from_input_csv(
     if not csv_path.is_file():
         raise FileNotFoundError(f"CSV file not found: {csv_path}")
 
-    raw_urls = _extract_raw_urls_loose(csv_path)
-    if not raw_urls:
+    raw_rows = _extract_rows_loose(csv_path)
+    if not raw_rows:
         logger.info("Input CSV is empty, nothing to archive")
         return None
 
@@ -100,16 +179,17 @@ def archive_completed_posts_from_input_csv(
     current_run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 
     completed_rows: list[dict] = []
-    remaining_urls: list[str] = []
+    remaining_rows: list[dict] = []
 
-    for raw_url in raw_urls:
+    for row in raw_rows:
+        raw_url = row["raw_url"]
         if not raw_url:
             continue
 
         try:
             share_url = normalize_share_url(raw_url)
         except ValueError:
-            remaining_urls.append(raw_url)
+            remaining_rows.append(row)
             continue
 
         post = get_post(session, share_url)
@@ -117,12 +197,13 @@ def archive_completed_posts_from_input_csv(
             completed_rows.append({
                 "url": raw_url,
                 "share_url": share_url,
+                "signal_group": row.get("signal_group"),
                 "final_state": post.state,
                 "processed_at": now_iso,
                 "run_id": current_run_id,
             })
         else:
-            remaining_urls.append(raw_url)
+            remaining_rows.append(row)
 
     if not completed_rows:
         logger.info("No completed posts found for archival")
@@ -133,13 +214,14 @@ def archive_completed_posts_from_input_csv(
     archive_path = archive_dir / f"completed-posts-{current_run_id}.csv"
 
     pd.DataFrame(completed_rows).to_csv(archive_path, index=False)
-    pd.DataFrame({"url": remaining_urls}).to_csv(csv_path, index=False)
+    remaining_df = pd.DataFrame(remaining_rows, columns=["raw_url", "signal_group"]).rename(columns={"raw_url": "url"})
+    remaining_df.to_csv(csv_path, index=False)
 
     logger.info(
         "Archived %d completed post(s) to %s and kept %d queued post(s) in %s",
         len(completed_rows),
         archive_path,
-        len(remaining_urls),
+        len(remaining_rows),
         csv_path,
     )
     return archive_path
@@ -163,10 +245,15 @@ def launch_like_reshare_campaign(handle: Optional[str] = None):
         )
 
     logger.info("Launching post campaign -> running as @%s | CSV: %s", handle, input_csv)
-    posts_df = load_posts_df(input_csv)
-    add_post_urls(session, posts_df["share_url"].tolist())
+    posts_df = load_posts_df(input_csv, session=session)
+    add_posts(session, posts_df.to_dict(orient="records"))
     posts = posts_df.to_dict(orient="records")
-    logger.info("Loaded %d posts from CSV - ready to like + reshare", len(posts))
+    action_counts = posts_df["post_action"].value_counts().to_dict() if not posts_df.empty else {}
+    logger.info(
+        "Loaded %d posts from CSV - policy: %s",
+        len(posts),
+        action_counts or {PostAction.LIKE_AND_RESHARE.value: 0, PostAction.LIKE_ONLY.value: 0},
+    )
 
     session.ensure_browser()
     process_posts(session, posts)

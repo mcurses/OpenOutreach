@@ -13,3 +13,16 @@ class ProfileState(str, Enum):
     CONNECTED = "connected"
     COMPLETED = "completed"
     FAILED = "failed"
+
+
+class PostState(str, Enum):
+    DISCOVERED = "discovered"
+    LIKED = "liked"
+    RESHARED = "reshared"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class PostAction(str, Enum):
+    LIKE_ONLY = "like_only"
+    LIKE_AND_RESHARE = "like_and_reshare"

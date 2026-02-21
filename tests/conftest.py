@@ -31,6 +31,10 @@ class FakeAccountSession:
 
     def __init__(self, db_session):
         self.db_session = db_session
+        self.account_cfg = {
+            "reshare_enabled_signal_groups": [],
+            "default_post_action": "like_and_reshare",
+        }
 
 
 @pytest.fixture

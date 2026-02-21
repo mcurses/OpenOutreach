@@ -10,3 +10,6 @@ __pycache__/
 assets/accounts.secrets.yaml
 assets/cookies/
 assets/data/
+assets/inputs/post_share_urls.csv
+assets/inputs/processed_runs/
+/*.db

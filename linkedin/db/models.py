@@ -33,8 +33,17 @@ class Post(Base):
 
     share_url = Column(String, primary_key=True)
     activity_urn = Column(String, nullable=True)
+    signal_group = Column(String, nullable=True)
+    post_action = Column(String, nullable=False, default="like_and_reshare")
     state = Column(String, nullable=False, default="discovered")
     failure_reason = Column(String, nullable=True)
 
     created_at = Column(DateTime, server_default=func.now(), nullable=False)
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class NetworkConnectEvent(Base):
+    __tablename__ = "network_connect_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)

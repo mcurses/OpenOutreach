@@ -7,6 +7,7 @@ from typing import Dict, Any, List
 
 import yaml
 from dotenv import load_dotenv
+from linkedin.navigation.enums import PostAction
 
 load_dotenv()
 
@@ -67,8 +68,11 @@ def get_account_config(handle: str) -> Dict[str, Any]:
     acct = _accounts_config[handle]
 
     input_csv_rel = acct.get("input_csv")
-    followup_rel  = acct.get("followup_template")
+    followup_rel = acct.get("followup_template")
     template_type = acct.get("followup_template_type")
+    post_input_csv_rel = acct.get("post_input_csv")
+    reshare_enabled_signal_groups = acct.get("reshare_enabled_signal_groups", []) or []
+    default_post_action = acct.get("default_post_action", PostAction.LIKE_AND_RESHARE.value)
 
     if input_csv_rel is None:
         raise ValueError(f"Missing 'input_csv' for account '{handle}'")
@@ -93,6 +97,9 @@ def get_account_config(handle: str) -> Dict[str, Any]:
         "input_csv": ASSETS_DIR / input_csv_rel,
         "followup_template": ASSETS_DIR / followup_rel,
         "followup_template_type": template_type,
+        "post_input_csv": ASSETS_DIR / post_input_csv_rel if post_input_csv_rel else None,
+        "reshare_enabled_signal_groups": [str(g).strip().lower() for g in reshare_enabled_signal_groups if str(g).strip()],
+        "default_post_action": str(default_post_action).strip().lower(),
     }
 
 def list_active_accounts() -> List[str]:
