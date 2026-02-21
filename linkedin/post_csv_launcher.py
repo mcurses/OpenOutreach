@@ -446,7 +446,7 @@ def launch_like_reshare_campaign(handle: Optional[str] = None):
             "Add it to assets/accounts.secrets.yaml."
         )
 
-    logger.info("Launching post campaign -> running as @%s | CSV: %s", handle, input_csv)
+    logger.info("Launching post campaign -> running as @%s | input: %s", handle, input_csv)
     session.ensure_browser()
     input_path = Path(input_csv)
     if input_path.suffix.lower() == ".jsonl":
